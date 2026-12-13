@@ -160,6 +160,35 @@ app.post("/api/rutas/auto", checkPuenteToken, checkDispatchTrack, async (req, re
   }
 });
 
+// ── Línea de cobro para el chofer (12-12-2026) ───────────────
+// El chofer no debe deducir si cobra o no: se lo dice el pedido, en la
+// observación que ve en DispatchTrack. La app manda sobre el estado de pago.
+const TIPOS_PAGADOS = ["Pedido Pagado", "Plan PrePago"];
+function clp(n) {
+  return "$" + Math.round(Number(n) || 0).toLocaleString("es-CL");
+}
+function textoCobro(pedido) {
+  if (pedido.consume_plan || pedido.tipo_pago === "Plan PrePago") return "NO COBRAR · Plan prepago";
+  if (pedido.cobro_cobrado || TIPOS_PAGADOS.includes(String(pedido.tipo_pago || ""))) return "NO COBRAR · Pagado";
+  if (!(Number(pedido.monto_total) > 0)) return "Sin cobro";
+  const doc = pedido.tipo_documento === "factura" ? "Factura" : pedido.tipo_documento === "boleta" ? "Boleta" : "Sin documento";
+  return `COBRAR ${clp(pedido.monto_total)} · ${doc}`;
+}
+function tagsPedido(pedido) {
+  const obs = [textoCobro(pedido), pedido.observacion].filter(Boolean).join(" | ");
+  return [
+    // Campos personalizados de DispatchTrack (mismos nombres que en tu cuenta).
+    pedido.marca ? { name: "Ruta", value: pedido.marca, type: "string" } : null,
+    pedido.tipo_documento === "factura" && pedido.rut_factura
+      ? { name: "Rut_Factura", value: pedido.rut_factura, type: "string" }
+      : null,
+    pedido.tipo_pago ? { name: "Tipo de Pago", value: pedido.tipo_pago, type: "string" } : null,
+    obs ? { name: "Observacion Adicional", value: obs, type: "string" } : null,
+    pedido.nro_jumpseller ? { name: "N° DTE", value: pedido.nro_jumpseller, type: "string" } : null,
+    pedido.creado_por ? { name: "Chofer", value: pedido.creado_por, type: "string" } : null,
+  ].filter(Boolean);
+}
+
 // ── POST /api/dispatches — crear despacho en DispatchTrack ──
 // El formulario llama aquí al confirmar. Body: { pedido: {...}, items: [...] }
 // El puente enriquece con cliente + domicilio desde Supabase y arma el
@@ -222,17 +251,7 @@ app.post("/api/dispatches", checkPuenteToken, checkDispatchTrack, async (req, re
         unit_price: String(Math.round((l.cantidad ?? 1) * (l.precio_unit ?? 0))),
         quantity: String(l.cantidad ?? 1),
       })),
-      tags: [
-        // Campos personalizados de DispatchTrack (mismos nombres que en tu cuenta).
-        pedido.marca ? { name: "Ruta", value: pedido.marca, type: "string" } : null,
-        pedido.tipo_documento === "factura" && pedido.rut_factura
-          ? { name: "Rut_Factura", value: pedido.rut_factura, type: "string" }
-          : null,
-        pedido.tipo_pago ? { name: "Tipo de Pago", value: pedido.tipo_pago, type: "string" } : null,
-        pedido.observacion ? { name: "Observacion Adicional", value: pedido.observacion, type: "string" } : null,
-        pedido.nro_jumpseller ? { name: "N° DTE", value: pedido.nro_jumpseller, type: "string" } : null,
-        pedido.creado_por ? { name: "Chofer", value: pedido.creado_por, type: "string" } : null,
-      ].filter(Boolean),
+      tags: tagsPedido(pedido),
     };
 
     // 3) Crear en DispatchTrack.
@@ -253,6 +272,29 @@ app.post("/api/dispatches", checkPuenteToken, checkDispatchTrack, async (req, re
     const detalle = err?.response?.data || err.message;
     console.error("Error creando dispatch:", JSON.stringify(detalle));
     return res.status(502).json({ error: "DispatchTrack rechazó el despacho.", detalle });
+  }
+});
+
+// ── POST /api/dispatches/cobro — actualizar la línea de cobro ──
+// Cuando la app registra un pago (p. ej. pago anticipado) o cambia el pedido,
+// se reescribe la observación en DispatchTrack para que el chofer no cobre.
+// Body: { numero_guia }. Best-effort: si el despacho ya se cerró, DT lo rechaza.
+app.post("/api/dispatches/cobro", checkPuenteToken, checkDispatchTrack, async (req, res) => {
+  const guia = req.body?.numero_guia;
+  if (!guia || !supabase) return res.status(400).json({ error: "Falta numero_guia." });
+  const { data: pedido, error } = await supabase.from("pedidos")
+    .select("numero_guia, marca, tipo_documento, rut_factura, tipo_pago, observacion, nro_jumpseller, creado_por, consume_plan, cobro_cobrado, monto_total")
+    .eq("numero_guia", guia).single();
+  if (error || !pedido) return res.status(404).json({ error: "Pedido no encontrado." });
+  try {
+    const r = await axios.put(`${DT_API_URL}/dispatches/${encodeURIComponent(guia)}`,
+      { tags: tagsPedido(pedido) }, { headers: dtHeaders() });
+    console.log(`💳 Cobro actualizado en DT ${guia}: ${textoCobro(pedido)}`);
+    return res.json({ ok: true, cobro: textoCobro(pedido), dispatchtrack: r.data });
+  } catch (e) {
+    const det = e?.response?.data || e.message;
+    console.error("No se pudo actualizar cobro en DT:", JSON.stringify(det));
+    return res.status(502).json({ error: "DispatchTrack rechazó la actualización.", detalle: det });
   }
 });
 
@@ -278,6 +320,15 @@ function parseEvaluations(answers) {
   for (const a of answers) {
     const campo = EVAL_CODES[a.code];
     if (campo) out[campo] = a.value;
+    // Formulario simplificado (dic-2026): una sola pregunta "¿Cómo se pagó?"
+    // reemplaza a Pago + Medio Pago. Valores: "Ya estaba pagado", "Transferencia",
+    // "Efectivo", "Tarjeta", "No pagó (por cobrar)", "Sin cobro".
+    if (/c[oó]mo se pag/i.test(String(a.name || "")) && a.value != null && a.value !== "") {
+      const v = String(a.value);
+      out.como_pago = v;
+      if (/no pag/i.test(v)) { out.pago = "No"; out.medio_pago = null; }
+      else { out.pago = "Sí"; out.medio_pago = /ya estaba/i.test(v) ? "Pagado antes" : v; }
+    }
   }
   return out;
 }
@@ -343,7 +394,8 @@ app.post("/api/webhooks/dispatchtrack", async (req, res) => {
       latitude: wp.latitude || evento.management_latitude || null,
       longitude: wp.longitude || evento.management_longitude || null,
       arrived_at: evento.arrived_at || null,
-      gestionado_en: evento.time_of_management || null,
+      // Algunos cierres llegan sin time_of_management: la hora de gestión es arrived_at.
+      gestionado_en: evento.time_of_management || ((evento.status ?? 0) >= 2 ? evento.arrived_at || null : null),
       raw: evento,
       actualizado_en: new Date().toISOString(),
     };
