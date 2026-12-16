@@ -174,8 +174,17 @@ function textoCobro(pedido) {
   const doc = pedido.tipo_documento === "factura" ? "Factura" : pedido.tipo_documento === "boleta" ? "Boleta" : "Sin documento";
   return `COBRAR ${clp(pedido.monto_total)} · ${doc}`;
 }
+// Alerta de recepción (16-12-2026): si el pedido lleva factura o guía de despacho, el
+// chofer debe pedir nombre, RUT y firma al cerrar la Venta: son la aceptación del documento.
+function textoRecepcion(pedido) {
+  const fac = pedido.tipo_documento === "factura";
+  const guia = !!(pedido.guia_despacho_url || pedido.guia_despacho_numero);
+  if (!fac && !guia) return "";
+  const doc = fac && guia ? "la factura y la guía de despacho" : fac ? "la factura" : "la guía de despacho";
+  return `PEDIR NOMBRE, RUT Y FIRMA de quien recibe: se requieren para aceptar ${doc}`;
+}
 function tagsPedido(pedido) {
-  const obs = [textoCobro(pedido), pedido.observacion].filter(Boolean).join(" | ");
+  const obs = [textoCobro(pedido), textoRecepcion(pedido), pedido.observacion].filter(Boolean).join(" | ");
   return [
     // Campos personalizados de DispatchTrack (mismos nombres que en tu cuenta).
     pedido.marca ? { name: "Ruta", value: pedido.marca, type: "string" } : null,
@@ -283,13 +292,13 @@ app.post("/api/dispatches/cobro", checkPuenteToken, checkDispatchTrack, async (r
   const guia = req.body?.numero_guia;
   if (!guia || !supabase) return res.status(400).json({ error: "Falta numero_guia." });
   const { data: pedido, error } = await supabase.from("pedidos")
-    .select("numero_guia, marca, tipo_documento, rut_factura, tipo_pago, observacion, nro_jumpseller, creado_por, consume_plan, cobro_cobrado, monto_total")
+    .select("numero_guia, marca, tipo_documento, rut_factura, tipo_pago, observacion, nro_jumpseller, creado_por, consume_plan, cobro_cobrado, monto_total, guia_despacho_url, guia_despacho_numero")
     .eq("numero_guia", guia).single();
   if (error || !pedido) return res.status(404).json({ error: "Pedido no encontrado." });
   try {
     const r = await axios.put(`${DT_API_URL}/dispatches/${encodeURIComponent(guia)}`,
       { tags: tagsPedido(pedido) }, { headers: dtHeaders() });
-    console.log(`💳 Cobro actualizado en DT ${guia}: ${textoCobro(pedido)}`);
+    console.log(`💳 Observación actualizada en DT ${guia}: ${textoCobro(pedido)} ${textoRecepcion(pedido)}`);
     return res.json({ ok: true, cobro: textoCobro(pedido), dispatchtrack: r.data });
   } catch (e) {
     const det = e?.response?.data || e.message;
